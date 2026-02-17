@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Hop!</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #1a1a2e;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100dvh;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  #game-wrapper {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+
+  #hud {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    width: 100%;
+    max-width: 480px;
+    padding: 0 4px;
+  }
+
+  #score-display {
+    font-size: 22px;
+    font-weight: 700;
+    color: #e0e0e0;
+    letter-spacing: 1px;
+  }
+
+  #score-display span {
+    color: #ffd700;
+  }
+
+  #best-display {
+    font-size: 14px;
+    color: #888;
+    font-weight: 500;
+  }
+
+  #best-display span {
+    color: #aaa;
+  }
+
+  canvas {
+    border-radius: 12px;
+    box-shadow: 0 0 40px rgba(0, 0, 0, 0.5), 0 0 80px rgba(50, 50, 100, 0.2);
+    cursor: pointer;
+    display: block;
+    max-width: 100vw;
+    max-height: calc(100dvh - 80px);
+  }
+
+  #overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    background: rgba(10, 10, 30, 0.85);
+    border-radius: 12px;
+    backdrop-filter: blur(4px);
+    pointer-events: none;
+    opacity: 1;
+    transition: opacity 0.3s;
+  }
+
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+
+  #overlay h1 {
+    font-size: 48px;
+    color: #ffd700;
+    margin-bottom: 8px;
+    text-shadow: 0 2px 10px rgba(255, 215, 0, 0.3);
+  }
+
+  #overlay .subtitle {
+    font-size: 16px;
+    color: #ccc;
+    margin-bottom: 32px;
+  }
+
+  #overlay .prompt {
+    font-size: 18px;
+    color: #fff;
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+
+  #overlay .game-over-score {
+    font-size: 28px;
+    color: #ff6b6b;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+
+  #overlay .new-best {
+    font-size: 14px;
+    color: #ffd700;
+    margin-bottom: 24px;
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+
+  #overlay .new-best.show { opacity: 1; }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 0.6; }
+    50% { opacity: 1; }
+  }
+</style>
+</head>
+<body>
+
+<div id="game-wrapper">
+  <div id="hud">
+    <div id="score-display">HOPS: <span id="score">0</span></div>
+    <div id="best-display">BEST: <span id="best">0</span></div>
+  </div>
+  <div style="position: relative;">
+    <canvas id="canvas"></canvas>
+    <div id="overlay">
+      <h1>HOP!</h1>
+      <div class="subtitle">Help the duck cross the road</div>
+      <div class="prompt">Tap or click to start</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+
+// ── Configuration ──────────────────────────────────────────────
+const COLS = 12;
+const VISIBLE_ROWS = 16;
+const CELL = 40;
+const W = COLS * CELL;
+const H = VISIBLE_ROWS * CELL;
+canvas.width = W;
+canvas.height = H;
+
+// ── Color Palettes ─────────────────────────────────────────────
+const LANE_COLORS = ['#c0392b', '#e67e22', '#8e44ad', '#2980b9', '#27ae60', '#d35400'];
+const SAFE_COLOR  = '#2d5a27';
+const GRASS_LIGHT = '#347a2c';
+const ROAD_COLOR  = '#3a3a4a';
+const ROAD_STRIPE = '#555568';
+
+// ── Game State ─────────────────────────────────────────────────
+let state = 'start'; // start | playing | dead
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('hopBest') || '0', 10);
+bestEl.textContent = bestScore;
+
+let player = { col: Math.floor(COLS / 2), row: 0, animY: 0, animX: 0 };
+let cameraRow = 0;
+let rows = [];
+let deathFlash = 0;
+let hopAnim = 0;
+
+// ── Row Generation ─────────────────────────────────────────────
+let nextRowIndex = 0;
+
+function generateRow(index) {
+  if (index === 0) {
+    return { type: 'safe', index };
+  }
+
+  // Every 6-8 rows, insert a safe row
+  if (index % (6 + Math.floor(Math.random() * 3)) === 0) {
+    return { type: 'safe', index };
+  }
+
+  // Obstacle row
+  const speed = (0.8 + Math.random() * 1.5) * (1 + index * 0.003);
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  const gap = 3 + Math.floor(Math.random() * 3);
+  const obstacleWidth = 1 + Math.floor(Math.random() * 2.5);
+  const colorIdx = Math.floor(Math.random() * LANE_COLORS.length);
+
+  // Generate obstacles spread across the row
+  const obstacles = [];
+  let x = Math.random() * COLS * CELL;
+  const totalWidth = (COLS + 8) * CELL;
+  while (x < totalWidth) {
+    obstacles.push({ x: x, w: obstacleWidth * CELL });
+    x += obstacleWidth * CELL + gap * CELL;
+  }
+
+  return {
+    type: 'road',
+    index,
+    speed: speed * dir,
+    obstacles,
+    color: LANE_COLORS[colorIdx],
+    obstacleWidth
+  };
+}
+
+function ensureRows() {
+  const needed = cameraRow + VISIBLE_ROWS + 5;
+  while (nextRowIndex <= needed) {
+    rows[nextRowIndex] = generateRow(nextRowIndex);
+    nextRowIndex++;
+  }
+}
+
+// ── Drawing ────────────────────────────────────────────────────
+function screenY(row) {
+  return H - (row - cameraRow + 1) * CELL;
+}
+
+function drawRow(row, sy) {
+  const r = rows[row];
+  if (!r) return;
+
+  if (r.type === 'safe') {
+    ctx.fillStyle = SAFE_COLOR;
+    ctx.fillRect(0, sy, W, CELL);
+    // Grass texture dots
+    ctx.fillStyle = GRASS_LIGHT;
+    for (let c = 0; c < COLS; c++) {
+      if ((c + row) % 3 === 0) {
+        ctx.fillRect(c * CELL + 12, sy + 10, 4, 4);
+        ctx.fillRect(c * CELL + 26, sy + 24, 3, 3);
+      }
+    }
+  } else {
+    ctx.fillStyle = ROAD_COLOR;
+    ctx.fillRect(0, sy, W, CELL);
+    // Road dashes
+    ctx.fillStyle = ROAD_STRIPE;
+    for (let c = 0; c < COLS; c += 2) {
+      ctx.fillRect(c * CELL + 4, sy + CELL / 2 - 1, CELL - 8, 2);
+    }
+    // Obstacles
+    ctx.fillStyle = r.color;
+    for (const ob of r.obstacles) {
+      let ox = ob.x % (W + ob.w * 2);
+      if (ox < -ob.w) ox += W + ob.w * 2;
+      drawObstacle(ox, sy, ob.w, CELL - 4, r.color);
+    }
+  }
+}
+
+function drawObstacle(x, y, w, h, color) {
+  const pad = 2;
+  const rx = x;
+  const ry = y + pad;
+  const rw = w;
+  const rh = h;
+  const radius = 4;
+
+  // Body
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, rw, rh, radius);
+  ctx.fill();
+
+  // Highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.beginPath();
+  ctx.roundRect(rx + 2, ry + 2, rw - 4, rh * 0.4, [radius, radius, 0, 0]);
+  ctx.fill();
+
+  // Outline
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, rw, rh, radius);
+  ctx.stroke();
+}
+
+function drawPlayer() {
+  const px = player.col * CELL + player.animX;
+  const py = screenY(player.row) + player.animY;
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(px + CELL / 2, py + CELL - 4, CELL * 0.35, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Duck body
+  const squish = Math.abs(hopAnim) > 0.1 ? Math.sin(hopAnim * Math.PI) * 3 : 0;
+  const bx = px + 4 - squish / 2;
+  const by = py + 4 + squish;
+  const bw = CELL - 8 + squish;
+  const bh = CELL - 10 - squish;
+
+  // Body
+  ctx.fillStyle = '#FFD93D';
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, bh, 6);
+  ctx.fill();
+
+  // Belly
+  ctx.fillStyle = '#FFF3B0';
+  ctx.beginPath();
+  ctx.roundRect(bx + 3, by + bh * 0.4, bw - 6, bh * 0.5, 4);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#222';
+  ctx.beginPath();
+  ctx.arc(bx + bw * 0.3, by + bh * 0.25, 2.5, 0, Math.PI * 2);
+  ctx.arc(bx + bw * 0.7, by + bh * 0.25, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eye shine
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(bx + bw * 0.3 + 1, by + bh * 0.25 - 1, 1, 0, Math.PI * 2);
+  ctx.arc(bx + bw * 0.7 + 1, by + bh * 0.25 - 1, 1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Beak
+  ctx.fillStyle = '#FF8C00';
+  ctx.beginPath();
+  ctx.moveTo(bx + bw * 0.35, by + bh * 0.42);
+  ctx.lineTo(bx + bw * 0.5, by + bh * 0.32);
+  ctx.lineTo(bx + bw * 0.65, by + bh * 0.42);
+  ctx.closePath();
+  ctx.fill();
+
+  // Outline
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, bh, 6);
+  ctx.stroke();
+}
+
+// ── Collision Detection ────────────────────────────────────────
+// Hitbox uses lower part of cell only (duck body sits at bottom of cell)
+const HITBOX_TOP_PCT = 0.4;  // ignore top 40% of cell
+const HITBOX_PAD_X = 6;      // horizontal inset to match duck body
+
+function checkCollision() {
+  const r = rows[player.row];
+  if (!r || r.type === 'safe') return false;
+
+  const sy = screenY(player.row);
+  const ph = CELL * (1 - HITBOX_TOP_PCT);
+  const py1 = sy + CELL * HITBOX_TOP_PCT;
+  const py2 = sy + CELL;
+
+  const px1 = player.col * CELL + HITBOX_PAD_X;
+  const px2 = px1 + CELL - HITBOX_PAD_X * 2;
+
+  for (const ob of r.obstacles) {
+    let ox = ob.x % (W + ob.w * 2);
+    if (ox < -ob.w) ox += W + ob.w * 2;
+
+    const ox1 = ox;
+    const ox2 = ox + ob.w;
+    const oy1 = sy + CELL * HITBOX_TOP_PCT;
+    const oy2 = sy + CELL;
+
+    const overlapX = px2 > ox1 && px1 < ox2;
+    const overlapY = py2 > oy1 && py1 < oy2;
+    if (overlapX && overlapY) return true;
+
+    const wox = ox - (W + ob.w * 2);
+    if (px2 > wox && px1 < wox + ob.w && overlapY) return true;
+
+    const wox2 = ox + (W + ob.w * 2);
+    if (px2 > wox2 && px1 < wox2 + ob.w && overlapY) return true;
+  }
+  return false;
+}
+
+// ── Update ─────────────────────────────────────────────────────
+function updateObstacles(dt) {
+  const startRow = Math.max(0, Math.floor(cameraRow - 2));
+  const endRow = Math.floor(cameraRow + VISIBLE_ROWS + 3);
+  for (let i = startRow; i <= endRow; i++) {
+    const r = rows[i];
+    if (!r || r.type === 'safe') continue;
+    for (const ob of r.obstacles) {
+      ob.x += r.speed * dt * 60;
+      // Wrap around
+      const totalWidth = W + ob.w * 2;
+      if (r.speed > 0 && ob.x > W + ob.w) {
+        ob.x -= totalWidth;
+      } else if (r.speed < 0 && ob.x < -ob.w) {
+        ob.x += totalWidth;
+      }
+    }
+  }
+}
+
+let animating = false;
+let animTarget = { col: 0, row: 0 };
+const ANIM_SPEED = 24;
+
+function update(dt) {
+  if (state !== 'playing') return;
+
+  updateObstacles(dt);
+
+  // Smooth camera
+  const targetCam = Math.max(0, player.row - 3);
+  cameraRow += (targetCam - cameraRow) * Math.min(1, dt * 8);
+
+  // Hop animation
+  if (animating) {
+    const dx = (animTarget.col * CELL - (player.col * CELL + player.animX));
+    const dy = 0 - player.animY;
+    const targetScreenYDiff = -(animTarget.row - player.row) * CELL - player.animY;
+
+    player.animX += dx * Math.min(1, dt * ANIM_SPEED);
+    player.animY += targetScreenYDiff * Math.min(1, dt * ANIM_SPEED);
+
+    if (Math.abs(dx) < 0.5 && Math.abs(targetScreenYDiff) < 0.5) {
+      player.col = animTarget.col;
+      player.row = animTarget.row;
+      player.animX = 0;
+      player.animY = 0;
+      animating = false;
+    }
+
+    hopAnim = Math.max(0, hopAnim - dt * 12);
+  }
+
+  ensureRows();
+
+  if (checkCollision()) {
+    die();
+  }
+}
+
+function hop(direction) {
+  if (state !== 'playing' || animating) return;
+
+  let newCol = player.col;
+  let newRow = player.row;
+
+  switch (direction) {
+    case 'up':    newRow++; break;
+    case 'down':  newRow = Math.max(0, newRow - 1); break;
+    case 'left':  newCol = Math.max(0, newCol - 1); break;
+    case 'right': newCol = Math.min(COLS - 1, newCol + 1); break;
+  }
+
+  if (newCol === player.col && newRow === player.row) return;
+
+  animTarget = { col: newCol, row: newRow };
+  animating = true;
+  hopAnim = 1;
+
+  if (newRow > score) {
+    score = newRow;
+    scoreEl.textContent = score;
+  }
+}
+
+function die() {
+  state = 'dead';
+  deathFlash = 1;
+
+  let isNewBest = false;
+  if (score > bestScore) {
+    bestScore = score;
+    localStorage.setItem('hopBest', bestScore.toString());
+    bestEl.textContent = bestScore;
+    isNewBest = true;
+  }
+
+  // Show overlay
+  overlay.innerHTML = `
+    <div class="game-over-score">Score: ${score}</div>
+    <div class="new-best ${isNewBest ? 'show' : ''}">New Best!</div>
+    <div class="prompt">Tap to try again</div>
+  `;
+  overlay.classList.remove('hidden');
+}
+
+function startGame() {
+  score = 0;
+  scoreEl.textContent = 0;
+  rows = [];
+  nextRowIndex = 0;
+  player = { col: Math.floor(COLS / 2), row: 0, animY: 0, animX: 0 };
+  cameraRow = 0;
+  animating = false;
+  ensureRows();
+  state = 'playing';
+  overlay.classList.add('hidden');
+}
+
+// ── Input ──────────────────────────────────────────────────────
+function handleInput(e) {
+  e.preventDefault();
+  if (state === 'start' || state === 'dead') {
+    startGame();
+    return;
+  }
+  hop('up');
+}
+
+canvas.addEventListener('click', handleInput);
+canvas.addEventListener('touchstart', handleInput, { passive: false });
+
+document.addEventListener('keydown', (e) => {
+  if (state === 'start' || state === 'dead') {
+    if (['Space', 'ArrowUp', 'KeyW', 'Enter'].includes(e.code)) {
+      e.preventDefault();
+      startGame();
+    }
+    return;
+  }
+
+  switch (e.code) {
+    case 'ArrowUp':
+    case 'KeyW':
+      e.preventDefault();
+      hop('up');
+      break;
+    case 'ArrowDown':
+    case 'KeyS':
+      e.preventDefault();
+      hop('down');
+      break;
+    case 'ArrowLeft':
+    case 'KeyA':
+      e.preventDefault();
+      hop('left');
+      break;
+    case 'ArrowRight':
+    case 'KeyD':
+      e.preventDefault();
+      hop('right');
+      break;
+    case 'Space':
+      e.preventDefault();
+      hop('up');
+      break;
+  }
+});
+
+// ── Render Loop ────────────────────────────────────────────────
+let lastTime = 0;
+
+function frame(time) {
+  const dt = Math.min(0.05, (time - lastTime) / 1000);
+  lastTime = time;
+
+  update(dt);
+
+  // Clear
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, W, H);
+
+  // Draw rows
+  const startRow = Math.floor(cameraRow);
+  for (let i = startRow - 1; i <= startRow + VISIBLE_ROWS + 1; i++) {
+    if (i < 0) continue;
+    const sy = screenY(i);
+    if (sy > H + CELL || sy < -CELL) continue;
+    drawRow(i, sy);
+  }
+
+  // Draw player
+  if (state === 'playing' || state === 'start') {
+    drawPlayer();
+  } else if (state === 'dead') {
+    // Flash red then show duck
+    if (deathFlash > 0) {
+      deathFlash -= 0.02;
+      ctx.fillStyle = `rgba(255, 50, 50, ${deathFlash * 0.4})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+    drawPlayer();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+// ── Init ───────────────────────────────────────────────────────
+ensureRows();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
